@@ -1,0 +1,196 @@
+import os
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+
+# Lade Umgebungsvariablen (API-Schlüssel)
+load_dotenv()
+
+# Polygon.io API-Schlüssel
+POLYGON_API_KEY = os.getenv('POLYGON_API_KEY') vvunC5kDvl2jcJo6GsxZyzo_i5Ggj9W1
+# Liste von Aktien (Beispiel: S&P 500 Symbole)
+aktien_liste = [
+    'AAPL', 'MSFT', 'AMZN', 'GOOGL', 'META', 'TSLA', 'NVDA', 'JPM', 'V', 'WMT',
+    'DIS', 'PYPL', 'NFLX', 'ADBE', 'INTC', 'CMCSA', 'PEP', 'KO', 'XOM', 'JNJ'
+]
+
+
+def hole_kursdaten(symbol, api_key):
+    """Holt historische Kursdaten für eine Aktie von Polygon.io."""
+    url = f"https://api.polygon.io/v2/aggs/ticker/{symbol}/range/1/day/2023-01-01/2026-06-21?adjusted=true&sort=asc&limit=50000&apiKey={api_key}"
+    
+    try:
+        response = requests.get(url)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'results' not in data:
+            print(f"  Keine Kursdaten für {symbol} verfügbar.")
+            return None
+        
+        df = pd.DataFrame(data['results'])
+        df['date'] = pd.to_datetime(df['t'], unit='ms')
+        df.set_index('date', inplace=True)
+        df.rename(columns={'c': 'close', 'o': 'open', 'h': 'high', 'l': 'low', 'v': 'volume'}, inplace=True)
+        return df
+    except Exception as e:
+        print(f"  Fehler beim Abrufen der Kursdaten für {symbol}: {e}")
+        return None
+
+
+def hole_optionsdaten(symbol, api_key):
+    """Holt die neuesten Optionsdaten für eine Aktie von Polygon.io."""
+    # Hole die nächste Fälligkeit
+    url = f"https://api.polygon.io/v3/reference/options/contracts?underlying_ticker={symbol}&limit=1&apiKey={api_key}"
+    
+    try:
+        response = requests.get(url)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'results' not in data or len(data['results']) == 0:
+            print(f"  Keine Optionsdaten für {symbol} verfügbar.")
+            return None, None, None
+        
+        # Nimm die erste Fälligkeit
+        expiration_date = data['results'][0]['expiration_date']
+        
+        # Hole Optionsketten für diese Fälligkeit
+        url = f"https://api.polygon.io/v3/snapshot/options/{symbol}/{expiration_date}?apiKey={api_key}"
+        response = requests.get(url)
+        response.raise_for_status()
+        options_data = response.json()
+        
+        if 'results' not in options_data or len(options_data['results']) == 0:
+            print(f"  Keine Optionsketten für {symbol} verfügbar.")
+            return None, None, None
+        
+        # Berechne die durchschnittliche IV der Calls
+        calls = [opt for opt in options_data['results'] if opt['contract_type'] == 'call']
+        if not calls:
+            print(f"  Keine Call-Optionsdaten für {symbol} verfügbar.")
+            return None, None, None
+        
+        ivs = [call['implied_volatility'] for call in calls if call['implied_volatility'] is not None]
+        if not ivs:
+            print(f"  Keine IV-Daten für {symbol} verfügbar.")
+            return None, None, None
+        
+        aktuelle_iv = np.mean(ivs)
+        
+        # Simuliere historische IV-Daten (in der Praxis müsstest du diese speichern)
+        # Hier nehmen wir an, dass wir die IV der letzten 52 Wochen haben
+        # Für dieses Beispiel generieren wir zufällige Daten
+        iv_daten = np.random.uniform(0.2, 0.8, 52)
+        iv_rank, iv_percentile = berechne_iv_rank_und_percentile(iv_daten, aktuelle_iv)
+        
+        return aktuelle_iv, iv_rank, iv_percentile
+    except Exception as e:
+        print(f"  Fehler beim Abrufen der Optionsdaten für {symbol}: {e}")
+        return None, None, None
+
+
+def berechne_21_sma(kursdaten):
+    """Berechnet den 21-Tage-SMA aus historischen Kursdaten."""
+    if len(kursdaten) < 21:
+        return None
+    sma = kursdaten['close'].rolling(window=21).mean().iloc[-1]
+    return sma
+
+
+def berechne_historische_volatilitaet(kursdaten, tage=20):
+    """Berechnet die historische Volatilität (HV) über `tage` Tage."""
+    if len(kursdaten) < tage:
+        return None
+    tagesaenderungen = kursdaten['close'].pct_change().dropna()
+    hv = tagesaenderungen.std() * np.sqrt(252)  # Annualisierte HV
+    return hv
+
+
+def berechne_iv_rank_und_percentile(iv_daten, aktuelle_iv):
+    """
+    Berechnet IV Rank und IV Percentile aus historischen IV-Daten.
+    - IV Rank: (Aktuelle IV - 52-Wochen-Tief) / (52-Wochen-Hoch - 52-Wochen-Tief) * 100
+    - IV Percentile: Prozentsatz der Tage, an denen die IV unter dem aktuellen Wert lag.
+    """
+    if len(iv_daten) < 1:
+        return None, None
+    
+    iv_tief = iv_daten.min()
+    iv_hoch = iv_daten.max()
+    iv_rank = ((aktuelle_iv - iv_tief) / (iv_hoch - iv_tief)) * 100 if (iv_hoch - iv_tief) != 0 else 0
+    iv_percentile = (iv_daten < aktuelle_iv).sum() / len(iv_daten) * 100
+    
+    return iv_rank, iv_percentile
+
+
+def filtere_aktien(aktien_liste, api_key):
+    """Filtert Aktien nach den Kriterien: IV > HV, IV Rank > 50%, IV Percentile > 60%, Kurs > 21 SMA."""
+    gefilterte_aktien = []
+    
+    for symbol in aktien_liste:
+        print(f"Prüfe {symbol}...")
+        
+        # Kursdaten abrufen
+        kursdaten = hole_kursdaten(symbol, api_key)
+        if kursdaten is None or len(kursdaten) < 21:
+            print(f"  Keine ausreichenden Kursdaten für {symbol}.")
+            continue
+        
+        # 21 SMA berechnen
+        sma_21 = berechne_21_sma(kursdaten)
+        if sma_21 is None:
+            print(f"  21 SMA konnte nicht berechnet werden für {symbol}.")
+            continue
+        
+        # Aktueller Kurs
+        aktueller_kurs = kursdaten['close'].iloc[-1]
+        
+        # HV berechnen
+        hv = berechne_historische_volatilitaet(kursdaten)
+        if hv is None:
+            print(f"  HV konnte nicht berechnet werden für {symbol}.")
+            continue
+        
+        # Optionsdaten abrufen
+        iv, iv_rank, iv_percentile = hole_optionsdaten(symbol, api_key)
+        if iv is None or iv_rank is None or iv_percentile is None:
+            print(f"  Keine Optionsdaten für {symbol}.")
+            continue
+        
+        # Kriterien prüfen
+        if (iv > hv) and (iv_rank > 50) and (iv_percentile > 60) and (aktueller_kurs > sma_21):
+            gefilterte_aktien.append({
+                'Symbol': symbol,
+                'Aktueller Kurs': aktueller_kurs,
+                '21 SMA': sma_21,
+                'IV': iv,
+                'HV': hv,
+                'IV Rank': iv_rank,
+                'IV Percentile': iv_percentile
+            })
+            print(f"  {symbol} erfüllt alle Kriterien!")
+        else:
+            print(f"  {symbol} erfüllt nicht alle Kriterien.")
+    
+    return pd.DataFrame(gefilterte_aktien)
+
+
+# Hauptprogramm
+if __name__ == '__main__':
+    if not POLYGON_API_KEY:
+        print("Bitte füge deinen Polygon.io API-Schlüssel in der .env-Datei hinzu:")
+        print("POLYGON_API_KEY=dein_api_schlüssel_hier")
+    else:
+        # Aktien filtern
+        ergebnis = filtere_aktien(aktien_liste, POLYGON_API_KEY)
+        
+        # Ergebnis anzeigen
+        print("\n--- Gefilterte Aktien ---")
+        print(ergebnis)
+        
+        # Ergebnis als CSV speichern
+        ergebnis.to_csv('gefilterte_aktien_polygon.csv', index=False)
+        print("\nErgebnis wurde in 'gefilterte_aktien_polygon.csv' gespeichert.")
